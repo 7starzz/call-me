@@ -35,8 +35,8 @@ interface ChatDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAllIgnore(messages: List<ChatMessageEntity>)
 
-    @Query("SELECT * FROM chat_messages WHERE roomId = :roomId AND timestamp > :sinceTs ORDER BY timestamp ASC LIMIT :limit")
-    suspend fun getMessagesSince(roomId: String, sinceTs: Long, limit: Int): List<ChatMessageEntity>
+    @Query("SELECT * FROM chat_messages WHERE roomId = :roomId AND timestamp > :sinceTs ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecentMessagesSinceDesc(roomId: String, sinceTs: Long, limit: Int): List<ChatMessageEntity>
 
     @Query("SELECT MAX(timestamp) FROM chat_messages WHERE roomId = :roomId")
     suspend fun getLatestTimestamp(roomId: String): Long?

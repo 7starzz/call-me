@@ -371,7 +371,7 @@ class CallMeRepository(context: Context) {
                     val req = runCatching { json.decodeFromString<SyncRequestPacket>(decrypted) }.getOrNull() ?: return@launch
                     if (req.requesterId == activeSession.deviceId) return@launch
                     delay(Random.nextLong(80L, 350L))
-                    val missed = chatDao.getMessagesSince(roomId, req.sinceTimestamp, limit = 50)
+                    val missed = chatDao.getRecentMessagesSinceDesc(roomId, req.sinceTimestamp, limit = 50).reversed()
                     if (missed.isNotEmpty()) {
                         val res = SyncResponsePacket(
                             requestId = req.requestId,
