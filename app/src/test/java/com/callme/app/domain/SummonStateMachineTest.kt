@@ -62,6 +62,11 @@ class SummonStateMachineTest {
         assertTrue(ackB.triggeredCooldown)
         assertTrue(ackB.shouldStopLocalVibration)
 
+        // Duplicate ACK echo from User B is ignored
+        val duplicateAckB = sm.onAckReceived("ev1", "userB", "Bob", myDeviceId = "userB", nowMs = 13_200L)
+        assertFalse(duplicateAckB.accepted)
+        assertFalse(duplicateAckB.triggeredCooldown)
+
         // User B stops vibrating and sees 60s cooldown
         val snapB = sm.snapshot("userB", 13_000L)
         assertFalse(snapB.shouldVibrate)
@@ -108,15 +113,57 @@ class SummonStateMachineTest {
     }
 
     @Test
-    fun `retained cooldown restoration clamps to 60s and ignores expired`() {
+    fun `remote ack arriving within network grace window after 10s still triggers cooldown`() {
         val sm = SummonStateMachine()
-        sm.restoreRetainedCooldown(cooldownRemainingMs = -5_000L, ackByName = "Bob", nowMs = 1_000L)
+        assertTrue(sm.onSummonReceived("ev-late", "userA", "Alice", nowMs = 10_000L))
+
+        // At t = 20_500L (0.5s after 10s window ended on initiator), remote ACK arrives in flight
+        val lateRemoteAck = sm.onAckReceived(
+            eventId = "ev-late",
+            ackUserId = "userB",
+            ackUserName = "Bob",
+            myDeviceId = "userA",
+            nowMs = 20_500L
+        )
+        assertTrue(lateRemoteAck.accepted)
+        assertTrue(lateRemoteAck.triggeredCooldown)
+
+        val snapA = sm.snapshot("userA", 20_500L)
+        assertFalse(snapA.canSummon)
+        assertTrue(snapA.isInCooldown)
+        assertEquals(60, snapA.cooldownRemainingSec)
+    }
+
+    @Test
+    fun `remote ack arriving after grace window is rejected`() {
+        val sm = SummonStateMachine()
+        assertTrue(sm.onSummonReceived("ev-expired", "userA", "Alice", nowMs = 10_000L))
+
+        val tooLate = sm.onAckReceived(
+            eventId = "ev-expired",
+            ackUserId = "userB",
+            ackUserName = "Bob",
+            myDeviceId = "userA",
+            nowMs = 23_000L
+        )
+        assertFalse(tooLate.accepted)
+        assertTrue(sm.snapshot("userA", 23_000L).canSummon)
+    }
+
+    @Test
+    fun `retained cooldown restoration clamps to 60s, ignores expired, and ignores already acked event`() {
+        val sm = SummonStateMachine()
+        sm.restoreRetainedCooldown(eventId = "ev-old", cooldownRemainingMs = -5_000L, ackByName = "Bob", nowMs = 1_000L)
         assertTrue(sm.snapshot("userA", 1_000L).canSummon)
 
-        sm.restoreRetainedCooldown(cooldownRemainingMs = 45_000L, ackByName = "Bob", nowMs = 1_000L)
+        sm.restoreRetainedCooldown(eventId = "ev-ret", cooldownRemainingMs = 45_000L, ackByName = "Bob", nowMs = 1_000L)
         val snap = sm.snapshot("userA", 1_000L)
         assertFalse(snap.canSummon)
         assertEquals(45, snap.cooldownRemainingSec)
         assertEquals("Bob", snap.lastAckByName)
+
+        // Same eventId arriving again with skewed clock (e.g. 60s remaining) must NOT extend cooldown
+        sm.restoreRetainedCooldown(eventId = "ev-ret", cooldownRemainingMs = 60_000L, ackByName = "Bob", nowMs = 6_000L)
+        assertEquals(40, sm.snapshot("userA", 6_000L).cooldownRemainingSec)
     }
 }

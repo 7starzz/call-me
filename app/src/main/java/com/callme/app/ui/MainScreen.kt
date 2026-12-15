@@ -62,7 +62,7 @@ fun MainScreen(
     messages: List<ChatMessageEntity>,
     peers: List<PeerInfo>,
     summonSnapshot: SummonStateMachine.SummonSnapshot,
-    onSendMessage: (String) -> Unit,
+    onSendMessage: (String) -> Boolean,
     onSummonClick: () -> Unit,
     onAckClick: () -> Unit,
     onToggleSound: (Boolean) -> Unit,
@@ -205,6 +205,7 @@ fun MainScreen(
                 ChatTab(
                     messages = messages,
                     myDeviceId = session.deviceId,
+                    isConnected = connectionStatus == ConnectionStatus.CONNECTED,
                     onSendMessage = onSendMessage,
                     modifier = Modifier.weight(1f)
                 )

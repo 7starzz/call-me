@@ -1,6 +1,8 @@
 package com.callme.app.data
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.SystemClock
 import com.callme.app.alerts.AlertController
 import com.callme.app.crypto.RoomCrypto
@@ -81,8 +83,10 @@ class CallMeRepository(context: Context) {
     @Volatile
     var isAppInForeground: Boolean = false
 
+    private val connectionLock = Any()
     private var mqttClient: MqttAsyncClient? = null
     private var currentRoomId: String? = null
+    private var currentBrokerUrl: String? = null
     private var currentAesKey: SecretKeySpec? = null
     private var currentTopics: MqttTopics? = null
     private var dbObserverJob: Job? = null
@@ -92,21 +96,24 @@ class CallMeRepository(context: Context) {
 
     init {
         startTickerLoop()
+        registerNetworkRecoveryCallback()
         _session.value?.let { existing ->
             observeRoomMessages(RoomCrypto.deriveRoomId(existing.roomPassphrase))
         }
     }
 
     fun login(session: UserSession) {
+        disconnectMqtt(publishOffline = true)
         sessionStore.saveSession(session)
         _session.value = session
         _lastError.value = null
         summonMachine.reset()
+        alertController.stopSummonAlert()
         refreshSnapshot()
         peerMap.clear()
         _peers.value = emptyList()
         observeRoomMessages(RoomCrypto.deriveRoomId(session.roomPassphrase))
-        connectIfLoggedIn()
+        connectIfLoggedIn(forceReconnect = true)
     }
 
     fun logout() {
@@ -127,28 +134,56 @@ class CallMeRepository(context: Context) {
         _session.value = _session.value?.copy(soundEnabled = enabled)
     }
 
-    fun connectIfLoggedIn() {
+    fun connectIfLoggedIn(forceReconnect: Boolean = false) {
         val activeSession = _session.value ?: return
-        connectAttemptJob?.cancel()
-        connectAttemptJob = scope.launch {
-            connectInternal(activeSession)
+        val targetRoomId = RoomCrypto.deriveRoomId(activeSession.roomPassphrase)
+        synchronized(connectionLock) {
+            val existingClient = mqttClient
+            val status = _connectionStatus.value
+            val sameTarget = currentRoomId == targetRoomId && currentBrokerUrl == activeSession.brokerUrl
+            if (!forceReconnect && existingClient != null && sameTarget &&
+                (existingClient.isConnected || status == ConnectionStatus.CONNECTING || status == ConnectionStatus.RECONNECTING)
+            ) {
+                return
+            }
+            connectAttemptJob?.cancel()
+            connectAttemptJob = scope.launch {
+                connectInternal(activeSession)
+            }
         }
     }
 
     fun disconnectMqtt(publishOffline: Boolean = false) {
-        heartbeatJob?.cancel()
-        connectAttemptJob?.cancel()
-        val client = mqttClient
-        val activeSession = _session.value
-        val topics = currentTopics
-        val key = currentAesKey
-        mqttClient = null
+        disconnectMqttInternal(publishOffline = publishOffline, cancelPendingConnect = true)
+    }
+
+    private fun disconnectMqttInternal(publishOffline: Boolean, cancelPendingConnect: Boolean) {
+        val client: MqttAsyncClient?
+        val activeSession: UserSession?
+        val topics: MqttTopics?
+        val key: SecretKeySpec?
+
+        synchronized(connectionLock) {
+            heartbeatJob?.cancel()
+            if (cancelPendingConnect) {
+                connectAttemptJob?.cancel()
+            }
+            client = mqttClient
+            activeSession = _session.value
+            topics = currentTopics
+            key = currentAesKey
+            mqttClient = null
+            currentBrokerUrl = null
+        }
+
+        updateConnectionStatus(ConnectionStatus.DISCONNECTED)
 
         if (client != null) {
             scope.launch {
                 try {
                     if (publishOffline && client.isConnected && activeSession != null && topics != null && key != null) {
-                        publishPresence(client, activeSession, topics, key, online = false)
+                        val token = publishPresence(client, activeSession, topics, key, online = false)
+                        token?.waitForCompletion(1_500)
                     }
                     if (client.isConnected) {
                         client.disconnect().waitForCompletion(2_000)
@@ -158,7 +193,23 @@ class CallMeRepository(context: Context) {
                 }
             }
         }
-        _connectionStatus.value = ConnectionStatus.DISCONNECTED
+    }
+
+    private fun registerNetworkRecoveryCallback() {
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val status = _connectionStatus.value
+                    if (_session.value != null &&
+                        (status == ConnectionStatus.ERROR || status == ConnectionStatus.DISCONNECTED)
+                    ) {
+                        connectIfLoggedIn(forceReconnect = true)
+                    }
+                }
+            })
+        } catch (_: Exception) {
+        }
     }
 
     private fun observeRoomMessages(roomId: String) {
@@ -171,51 +222,53 @@ class CallMeRepository(context: Context) {
     }
 
     private fun connectInternal(activeSession: UserSession) {
-        val existingClient = mqttClient
-        if (existingClient != null && existingClient.isConnected && currentRoomId == RoomCrypto.deriveRoomId(activeSession.roomPassphrase)) {
-            return
-        }
-        disconnectMqtt(publishOffline = false)
+        disconnectMqttInternal(publishOffline = false, cancelPendingConnect = false)
 
         val roomId = RoomCrypto.deriveRoomId(activeSession.roomPassphrase)
         val aesKey = RoomCrypto.deriveAesKey(activeSession.roomPassphrase)
         val topics = MqttTopics(roomId)
-        currentRoomId = roomId
-        currentAesKey = aesKey
-        currentTopics = topics
 
-        // Seed self in peer list immediately
+        synchronized(connectionLock) {
+            currentRoomId = roomId
+            currentBrokerUrl = activeSession.brokerUrl
+            currentAesKey = aesKey
+            currentTopics = topics
+        }
+
+        // Seed self in peer list (online flag tracks actual connectionStatus)
         peerMap[activeSession.deviceId] = PeerInfo(
             deviceId = activeSession.deviceId,
             nickname = activeSession.nickname,
             avatarColorIndex = activeSession.avatarColorIndex,
-            online = true,
+            online = false,
             lastSeenMs = System.currentTimeMillis()
         )
-        publishPeerList()
-
-        _connectionStatus.value = ConnectionStatus.CONNECTING
+        updateConnectionStatus(ConnectionStatus.CONNECTING)
         _lastError.value = null
 
         val clientId = "callme_${activeSession.deviceId.take(12)}_${UUID.randomUUID().toString().take(6)}"
         try {
             val client = MqttAsyncClient(activeSession.brokerUrl, clientId, MemoryPersistence())
-            mqttClient = client
+            synchronized(connectionLock) {
+                mqttClient = client
+            }
 
             client.setCallback(object : MqttCallbackExtended {
                 override fun connectComplete(reconnect: Boolean, serverURI: String?) {
-                    _connectionStatus.value = ConnectionStatus.CONNECTED
+                    if (mqttClient !== client) return
+                    updateConnectionStatus(ConnectionStatus.CONNECTED)
                     _lastError.value = null
                     subscribeAndAnnounce(client, activeSession, topics, aesKey, roomId)
                 }
 
                 override fun connectionLost(cause: Throwable?) {
                     if (mqttClient === client) {
-                        _connectionStatus.value = ConnectionStatus.RECONNECTING
+                        updateConnectionStatus(ConnectionStatus.RECONNECTING)
                     }
                 }
 
                 override fun messageArrived(topic: String, message: MqttMessage) {
+                    if (mqttClient !== client) return
                     handleIncomingMessage(
                         topic = topic,
                         message = message,
@@ -249,19 +302,21 @@ class CallMeRepository(context: Context) {
 
             client.connect(options, null, object : IMqttActionListener {
                 override fun onSuccess(asyncActionToken: IMqttToken?) {
-                    _connectionStatus.value = ConnectionStatus.CONNECTED
-                    _lastError.value = null
+                    if (mqttClient === client) {
+                        updateConnectionStatus(ConnectionStatus.CONNECTED)
+                        _lastError.value = null
+                    }
                 }
 
                 override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
                     if (mqttClient === client) {
-                        _connectionStatus.value = ConnectionStatus.ERROR
+                        updateConnectionStatus(ConnectionStatus.ERROR)
                         _lastError.value = exception?.localizedMessage ?: "连接失败，请检查网络或服务器地址"
                     }
                 }
             })
         } catch (e: Exception) {
-            _connectionStatus.value = ConnectionStatus.ERROR
+            updateConnectionStatus(ConnectionStatus.ERROR)
             _lastError.value = e.localizedMessage ?: "MQTT 初始化失败"
         }
     }
@@ -347,6 +402,7 @@ class CallMeRepository(context: Context) {
                     val remaining = state.cooldownEndsAtEpochMs - System.currentTimeMillis()
                     if (remaining > 0L) {
                         summonMachine.restoreRetainedCooldown(
+                            eventId = state.eventId,
                             cooldownRemainingMs = remaining,
                             ackByName = state.ackByName,
                             nowMs = SystemClock.elapsedRealtime()
@@ -357,12 +413,17 @@ class CallMeRepository(context: Context) {
 
                 topic.startsWith("callme/v1/$roomId/presence/") -> {
                     val presence = runCatching { json.decodeFromString<PresencePacket>(decrypted) }.getOrNull() ?: return@launch
+                    val effectiveLastSeen = if (!message.isRetained && presence.online) {
+                        System.currentTimeMillis()
+                    } else {
+                        presence.lastSeenMs
+                    }
                     peerMap[presence.deviceId] = PeerInfo(
                         deviceId = presence.deviceId,
                         nickname = presence.nickname,
                         avatarColorIndex = presence.avatarColor,
                         online = presence.online,
-                        lastSeenMs = presence.lastSeenMs
+                        lastSeenMs = effectiveLastSeen
                     )
                     publishPeerList()
                 }
@@ -408,6 +469,7 @@ class CallMeRepository(context: Context) {
         roomId: String
     ) {
         val nowElapsed = SystemClock.elapsedRealtime()
+        val latestSoundEnabled = _session.value?.soundEnabled ?: activeSession.soundEnabled
         when (packet.type) {
             "SUMMON" -> {
                 val accepted = summonMachine.onSummonReceived(
@@ -433,7 +495,7 @@ class CallMeRepository(context: Context) {
                     if (packet.senderId != activeSession.deviceId) {
                         alertController.triggerSummonAlert(
                             initiatorName = packet.senderName,
-                            playSound = activeSession.soundEnabled
+                            playSound = latestSoundEnabled
                         )
                     }
                 }
@@ -469,14 +531,18 @@ class CallMeRepository(context: Context) {
         }
     }
 
-    fun sendChatMessage(text: String) {
+    fun sendChatMessage(text: String): Boolean {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        val activeSession = _session.value ?: return
-        val roomId = currentRoomId ?: return
-        val topics = currentTopics ?: return
-        val aesKey = currentAesKey ?: return
-        val client = mqttClient ?: return
+        if (trimmed.isEmpty()) return false
+        val activeSession = _session.value ?: return false
+        val roomId = currentRoomId ?: return false
+        val topics = currentTopics ?: return false
+        val aesKey = currentAesKey ?: return false
+        val client = mqttClient
+        if (client == null || !client.isConnected) {
+            _lastError.value = "当前未连接到群组，消息暂未发送"
+            return false
+        }
 
         val packet = ChatPacket(
             msgId = UUID.randomUUID().toString(),
@@ -489,10 +555,9 @@ class CallMeRepository(context: Context) {
         )
         scope.launch {
             chatDao.insertIgnore(packet.toEntity(roomId))
-            if (client.isConnected) {
-                publishEncrypted(client, topics.chat, json.encodeToString(packet), aesKey, qos = 1, retained = false)
-            }
+            publishEncrypted(client, topics.chat, json.encodeToString(packet), aesKey, qos = 1, retained = false)
         }
+        return true
     }
 
     fun sendSummon(): Boolean {
@@ -640,13 +705,18 @@ class CallMeRepository(context: Context) {
         _summonSnapshot.value = summonMachine.snapshot(deviceId, SystemClock.elapsedRealtime())
     }
 
+    private fun updateConnectionStatus(status: ConnectionStatus) {
+        _connectionStatus.value = status
+        publishPeerList()
+    }
+
     private fun publishPresence(
         client: MqttAsyncClient,
         activeSession: UserSession,
         topics: MqttTopics,
         aesKey: SecretKeySpec,
         online: Boolean
-    ) {
+    ): IMqttDeliveryToken? {
         val packet = PresencePacket(
             deviceId = activeSession.deviceId,
             nickname = activeSession.nickname,
@@ -654,7 +724,7 @@ class CallMeRepository(context: Context) {
             online = online,
             lastSeenMs = System.currentTimeMillis()
         )
-        publishEncrypted(
+        return publishEncrypted(
             client,
             topics.presence(activeSession.deviceId),
             json.encodeToString(packet),
@@ -671,8 +741,8 @@ class CallMeRepository(context: Context) {
         aesKey: SecretKeySpec,
         qos: Int,
         retained: Boolean
-    ) {
-        try {
+    ): IMqttDeliveryToken? {
+        return try {
             val encrypted = RoomCrypto.encrypt(plaintext, aesKey)
             val msg = MqttMessage(encrypted.toByteArray(StandardCharsets.UTF_8)).apply {
                 this.qos = qos
@@ -680,15 +750,21 @@ class CallMeRepository(context: Context) {
             }
             client.publish(topic, msg)
         } catch (_: Exception) {
+            null
         }
     }
 
     private fun publishPeerList() {
         val now = System.currentTimeMillis()
         val selfId = _session.value?.deviceId
+        val selfConnected = _connectionStatus.value == ConnectionStatus.CONNECTED
         val normalized = peerMap.values.map { peer ->
-            val stale = peer.deviceId != selfId && (now - peer.lastSeenMs) > 95_000L
-            if (stale && peer.online) peer.copy(online = false) else peer
+            if (peer.deviceId == selfId) {
+                peer.copy(online = selfConnected)
+            } else {
+                val stale = (now - peer.lastSeenMs) > 95_000L
+                if (stale && peer.online) peer.copy(online = false) else peer
+            }
         }.sortedWith(compareByDescending<PeerInfo> { it.online }.thenBy { it.nickname })
         _peers.value = normalized
     }

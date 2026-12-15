@@ -55,16 +55,23 @@ import java.util.Locale
 fun ChatTab(
     messages: List<ChatMessageEntity>,
     myDeviceId: String,
-    onSendMessage: (String) -> Unit,
+    isConnected: Boolean,
+    onSendMessage: (String) -> Boolean,
     modifier: Modifier = Modifier
 ) {
     var inputText by remember { mutableStateOf("") }
+    var hasScrolledInitially by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.size - 1)
+            if (!hasScrolledInitially) {
+                listState.scrollToItem(messages.size - 1)
+                hasScrolledInitially = true
+            } else {
+                listState.animateScrollToItem(messages.size - 1)
+            }
         }
     }
 
@@ -132,13 +139,18 @@ fun ChatTab(
                 TextField(
                     value = inputText,
                     onValueChange = { inputText = it },
-                    placeholder = { Text("发消息...", fontSize = 15.sp, color = Color(0xFF999999)) },
+                    placeholder = {
+                        Text(
+                            text = if (isConnected) "发消息..." else "连接中，恢复后可发消息...",
+                            fontSize = 15.sp,
+                            color = Color(0xFF999999)
+                        )
+                    },
                     maxLines = 4,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(
                         onSend = {
-                            if (inputText.isNotBlank()) {
-                                onSendMessage(inputText)
+                            if (isConnected && inputText.isNotBlank() && onSendMessage(inputText)) {
                                 inputText = ""
                             }
                         }
@@ -157,12 +169,11 @@ fun ChatTab(
 
                 Button(
                     onClick = {
-                        if (inputText.isNotBlank()) {
-                            onSendMessage(inputText)
+                        if (isConnected && inputText.isNotBlank() && onSendMessage(inputText)) {
                             inputText = ""
                         }
                     },
-                    enabled = inputText.isNotBlank(),
+                    enabled = isConnected && inputText.isNotBlank(),
                     shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = WeChatGreen,

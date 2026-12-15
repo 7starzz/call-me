@@ -57,12 +57,16 @@ class CallMeForegroundService : Service() {
                 repo.sendAck()
             }
             ACTION_STOP -> {
-                repo.disconnectMqtt(publishOffline = true)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             else -> {
+                if (repo.session.value == null) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 repo.connectIfLoggedIn()
             }
         }

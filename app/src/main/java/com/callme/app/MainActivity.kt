@@ -84,10 +84,10 @@ class MainActivity : ComponentActivity() {
                         onSummonClick = { repository.sendSummon() },
                         onAckClick = { repository.sendAck() },
                         onToggleSound = { enabled -> repository.setSoundEnabled(enabled) },
-                        onReconnect = { repository.connectIfLoggedIn() },
+                        onReconnect = { repository.connectIfLoggedIn(forceReconnect = true) },
                         onLogout = {
-                            CallMeForegroundService.stop(this@MainActivity)
                             repository.logout()
+                            CallMeForegroundService.stop(this@MainActivity)
                             selectedTab = 0
                         }
                     )

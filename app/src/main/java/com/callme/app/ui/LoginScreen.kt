@@ -260,9 +260,14 @@ fun LoginScreen(
                         val trimmedPass = passphrase.trim()
                         val trimmedNick = nickname.trim()
                         val trimmedBroker = brokerUrl.trim().ifEmpty { UserSession.DEFAULT_BROKER_URL }
+                        val validBrokerScheme = trimmedBroker.startsWith("ssl://") ||
+                            trimmedBroker.startsWith("tcp://") ||
+                            trimmedBroker.startsWith("ws://") ||
+                            trimmedBroker.startsWith("wss://")
                         when {
                             trimmedPass.length < 2 -> errorMsg = "群组口令至少需要 2 个字符"
                             trimmedNick.isEmpty() -> errorMsg = "请输入你的个人昵称"
+                            !validBrokerScheme -> errorMsg = "中继地址需以 ssl://、tcp://、ws:// 或 wss:// 开头"
                             else -> onLogin(
                                 UserSession(
                                     roomPassphrase = trimmedPass,
