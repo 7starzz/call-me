@@ -2,7 +2,7 @@
 
 一个轻量级、**无需自建后台服务器**的 Android 群体聊天与强提醒「摇人」应用，面向 **2–10 人小群体**跨网络（4G/5G/Wi-Fi）同时使用。
 
-> 当前版本：`v0.9`（仅 Android 平台，最低支持 Android 8.0 / API 26，目标适配 Android 15 / API 35）。
+> 当前版本：`v0.9.1`（仅 Android 平台，最低支持 Android 8.0 / API 26，目标适配 Android 15 / API 35）。
 
 ---
 
@@ -44,7 +44,7 @@
 
 仓库已内置 [build.yml](.github/workflows/build.yml)（无需本地安装 Android 工具链即可在云端编译）：
 1. 推送代码到私人仓库的 `main` 或 `master` 分支，GitHub Actions 会自动执行单元测试（`gradle testDebugUnitTest`）并编译调试签名安装包（`gradle assembleDebug`），在 **Actions -> Build Android APK -> Artifacts** 中可下载 `call-me-debug-apk`。
-2. 推送版本标签（如 `v0.9`、`v1.0`）时，会自动创建对应 **GitHub Release** 并附上可直接安装的 APK（例如 `call-me-v0.9.apk`，采用 debug 签名便于直接侧载安装）。
+2. 推送版本标签（如 `v0.9.1`、`v1.0`）时，会自动创建对应 **GitHub Release** 并附上可直接安装的 APK（例如 `call-me-v0.9.1.apk`，采用 debug 签名便于直接侧载安装）。
 3. GitHub 免费账号每月为私人仓库提供 2,000 分钟免费 Linux 构建额度。
 
 ## 本地编译与测试（可选）
